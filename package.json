@@ -2,7 +2,6 @@
   "name": "video2script",
   "version": "0.1.0",
   "description": "配音画本自动化系统 - 自动生成标准配音画本",
-  "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
