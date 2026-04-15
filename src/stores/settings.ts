@@ -7,7 +7,11 @@ const DEFAULTS: Record<string, string> = {
   gemini_base_url: 'https://generativelanguage.googleapis.com',
   gemini_model: 'gemini-2.0-flash',
   compression_threshold_mb: '200',
+  compress_crf: '28',
+  compress_max_resolution: '720',
   ffmpeg_preset: 'ultrafast',
+  enable_auto_split: 'true',
+  split_duration_sec: '600',
   enable_dubbing_hints: 'false',
 }
 

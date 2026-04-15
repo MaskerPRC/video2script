@@ -1,10 +1,18 @@
 import { ipcMain, BrowserWindow } from 'electron'
 import { getDatabase } from '../services/database'
-import { getGeminiConfig, uploadVideoToGemini, analyzeVideo } from '../services/gemini'
-import { needsCompression, compressVideo, generateOutputPath } from '../services/video-processor'
+import { getGeminiConfig, uploadVideoToGemini, analyzeVideo, mergeSegmentResults } from '../services/gemini'
+import {
+  needsCompression,
+  compressVideo,
+  splitVideo,
+  generateOutputPath,
+  getVideoInfo,
+  type CompressOptions,
+  type SplitSegmentInfo,
+} from '../services/video-processor'
 import { parseGeminiResponse, saveAnalysisResult } from '../services/segment-parser'
 import { buildAnalysisPrompt } from '../prompts/video-analysis'
-import { logInfo, logError } from '../utils/logger'
+import { logInfo, logError, logWarn } from '../utils/logger'
 
 interface IpcResult<T = any> {
   success: boolean
@@ -12,129 +20,232 @@ interface IpcResult<T = any> {
   error?: string
 }
 
-function sendStatusToRenderer(episodeId: number, step: string, message: string): void {
-  const windows = BrowserWindow.getAllWindows()
-  for (const win of windows) {
+function sendStatus(episodeId: number, step: string, message: string): void {
+  for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
       win.webContents.send('analysis:status', { episodeId, step, message })
     }
   }
 }
 
-function updateEpisodeStatus(db: any, episodeId: number, status: string, extra?: Record<string, any>): void {
+function sendProgress(channel: string, episodeId: number, percent: number): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, { episodeId, percent })
+    }
+  }
+}
+
+function updateEpisode(db: any, episodeId: number, status: string, extra?: Record<string, any>): void {
   const fields = ['status = ?', 'updated_at = CURRENT_TIMESTAMP']
   const values: any[] = [status]
-
   if (extra) {
     for (const [key, value] of Object.entries(extra)) {
       fields.push(`${key} = ?`)
       values.push(value)
     }
   }
-
   values.push(episodeId)
   db.prepare(`UPDATE episodes SET ${fields.join(', ')} WHERE id = ?`).run(...values)
 }
 
+function getSettingStr(db: any, key: string, fallback: string): string {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
+  return row?.value ?? fallback
+}
+
+function getSettingNum(db: any, key: string, fallback: number): number {
+  const v = parseFloat(getSettingStr(db, key, String(fallback)))
+  return isNaN(v) ? fallback : v
+}
+
+function getSettingBool(db: any, key: string, fallback: boolean): boolean {
+  const v = getSettingStr(db, key, String(fallback))
+  return v === 'true'
+}
+
+// ========== 主分析流程 ==========
+
 async function runAnalysis(episodeId: number): Promise<any> {
   const db = getDatabase()
 
-  // 1. Load episode
+  // 1. 加载集数信息
   const episode = db.prepare('SELECT * FROM episodes WHERE id = ?').get(episodeId) as any
-  if (!episode) {
-    throw new Error(`Episode ${episodeId} not found`)
-  }
-
-  if (!episode.video_path) {
-    throw new Error(`Episode ${episodeId} has no video file`)
-  }
+  if (!episode) throw new Error(`集数 ${episodeId} 不存在`)
+  if (!episode.video_path) throw new Error(`集数 ${episodeId} 未设置视频文件`)
 
   logInfo(`开始处理第 ${episode.episode_number} 集`, 'analysis')
-  sendStatusToRenderer(episodeId, 'start', `开始处理第 ${episode.episode_number} 集`)
+  sendStatus(episodeId, 'start', `开始处理第 ${episode.episode_number} 集`)
 
-  // 2. Compression check
-  const thresholdRow = db.prepare("SELECT value FROM settings WHERE key = ?").get('compression_threshold_mb') as { value: string } | undefined
-  const thresholdMB = thresholdRow ? parseFloat(thresholdRow.value) : 200
+  // 2. 读取配置
+  const geminiConfig = getGeminiConfig(db)
+  const compressionThreshold = getSettingNum(db, 'compression_threshold_mb', 200)
+  const ffmpegPreset = getSettingStr(db, 'ffmpeg_preset', 'ultrafast')
+  const enableHints = getSettingBool(db, 'enable_dubbing_hints', false)
+  const enableSplit = getSettingBool(db, 'enable_auto_split', true)
+  const splitDuration = getSettingNum(db, 'split_duration_sec', 600)
+  const compressCrf = getSettingNum(db, 'compress_crf', 28)
+  const compressMaxRes = getSettingNum(db, 'compress_max_resolution', 720)
 
-  let videoPathForUpload = episode.video_path
+  let totalInputTokens = 0
+  let totalOutputTokens = 0
 
-  const shouldCompress = await needsCompression(episode.video_path, thresholdMB)
+  // 3. 质量压缩（减少多模态 tokens）
+  let processedVideoPath = episode.video_path
+
+  const shouldCompress = await needsCompression(episode.video_path, compressionThreshold)
   if (shouldCompress) {
-    logInfo('视频需要压缩，开始压缩...', 'analysis')
-    sendStatusToRenderer(episodeId, 'compressing', '正在压缩视频...')
-    updateEpisodeStatus(db, episodeId, 'compressing')
+    logInfo(`视频文件超过 ${compressionThreshold}MB，开始质量压缩...`, 'analysis')
+    sendStatus(episodeId, 'compressing', '正在质量压缩视频（降低分辨率和码率以减少 AI tokens）...')
+    updateEpisode(db, episodeId, 'compressing')
 
-    const outputPath = generateOutputPath(episode.video_path)
-
-    const onProgress = (percent: number) => {
-      const windows = BrowserWindow.getAllWindows()
-      for (const win of windows) {
-        if (!win.isDestroyed()) {
-          win.webContents.send('video:compress-progress', { episodeId, percent })
-        }
-      }
+    const outputPath = generateOutputPath(episode.video_path, 'compressed')
+    const compressOpts: CompressOptions = {
+      crf: compressCrf,
+      preset: ffmpegPreset,
+      maxResolution: compressMaxRes,
+      audioBitrate: '64k',
     }
 
-    videoPathForUpload = await compressVideo(episode.video_path, outputPath, onProgress)
-    updateEpisodeStatus(db, episodeId, 'compressing', { compressed_video_path: videoPathForUpload })
-    logInfo('视频压缩完成', 'analysis')
+    processedVideoPath = await compressVideo(
+      episode.video_path,
+      outputPath,
+      compressOpts,
+      (pct) => sendProgress('video:compress-progress', episodeId, pct),
+    )
+
+    updateEpisode(db, episodeId, 'compressing', { compressed_video_path: processedVideoPath })
+    const info = await getVideoInfo(processedVideoPath)
+    const origInfo = await getVideoInfo(episode.video_path)
+    const ratio = ((1 - info.size / origInfo.size) * 100).toFixed(1)
+    logInfo(`质量压缩完成，体积减少 ${ratio}%（${(origInfo.size / 1048576).toFixed(1)}MB → ${(info.size / 1048576).toFixed(1)}MB）`, 'analysis')
   } else if (episode.compressed_video_path) {
-    // Use previously compressed video if available
-    videoPathForUpload = episode.compressed_video_path
+    processedVideoPath = episode.compressed_video_path
   }
 
-  // 3. Upload to Gemini
-  logInfo('正在上传视频到 Gemini...', 'analysis')
-  sendStatusToRenderer(episodeId, 'uploading', '正在上传视频到 Gemini...')
-  updateEpisodeStatus(db, episodeId, 'uploading')
+  // 4. 时长切割（可选）
+  const videoInfo = await getVideoInfo(processedVideoPath)
 
-  const geminiConfig = getGeminiConfig(db)
+  let splitSegments: SplitSegmentInfo[]
+  let needsMerge = false
 
-  const fileUri = await uploadVideoToGemini(videoPathForUpload, geminiConfig, (msg) => {
-    logInfo(msg, 'analysis')
-    sendStatusToRenderer(episodeId, 'uploading', msg)
+  if (enableSplit && videoInfo.duration > splitDuration * 1.2) {
+    logInfo(`视频时长 ${(videoInfo.duration / 60).toFixed(1)} 分钟，超过切割阈值 ${splitDuration / 60} 分钟，开始自动切割...`, 'analysis')
+    sendStatus(episodeId, 'splitting', `正在将视频切割成约 ${splitDuration / 60} 分钟的片段...`)
+
+    const splitResult = await splitVideo(
+      processedVideoPath,
+      splitDuration,
+      (pct) => sendProgress('video:split-progress', episodeId, pct),
+    )
+
+    splitSegments = splitResult.segments
+    needsMerge = splitSegments.length > 1
+    logInfo(`切割完成，共 ${splitSegments.length} 个片段`, 'analysis')
+  } else {
+    splitSegments = [{
+      index: 0,
+      filePath: processedVideoPath,
+      startTime: 0,
+      endTime: videoInfo.duration,
+      duration: videoInfo.duration,
+    }]
+  }
+
+  updateEpisode(db, episodeId, 'uploading', {
+    total_duration_seconds: videoInfo.duration,
   })
 
-  updateEpisodeStatus(db, episodeId, 'uploading', { gemini_file_uri: fileUri })
-  logInfo(`文件已上传，URI: ${fileUri}`, 'analysis')
-
-  // 4. Build prompt and analyze
-  logInfo('开始 Gemini 分析...', 'analysis')
-  sendStatusToRenderer(episodeId, 'analyzing', '正在分析视频...')
-  updateEpisodeStatus(db, episodeId, 'analyzing')
-
-  // Get analysis settings
-  const enableHintsRow = db.prepare("SELECT value FROM settings WHERE key = ?").get('enable_dubbing_hints') as { value: string } | undefined
-  const enableHints = enableHintsRow ? enableHintsRow.value !== 'false' : true
-
+  // 5. 逐段上传 + 分析
   const prompt = buildAnalysisPrompt(episode.script_text, enableHints)
+  const segmentRawResults: {
+    index: number
+    timeOffset: number
+    duration: number
+    rawText: string
+  }[] = []
 
-  const analysisResult = await analyzeVideo(fileUri, geminiConfig, prompt)
+  for (const seg of splitSegments) {
+    const segLabel = splitSegments.length > 1
+      ? `片段 ${seg.index + 1}/${splitSegments.length}`
+      : ''
 
-  // 5. Store raw result and token counts
-  updateEpisodeStatus(db, episodeId, 'analyzing', {
-    raw_result: analysisResult.text,
-    cost_input_tokens: analysisResult.inputTokens,
-    cost_output_tokens: analysisResult.outputTokens,
+    // 上传
+    logInfo(`${segLabel} 正在上传到 Gemini...`.trim(), 'analysis')
+    sendStatus(episodeId, 'uploading', `${segLabel} 正在上传视频到 Gemini...`.trim())
+
+    const fileUri = await uploadVideoToGemini(seg.filePath, geminiConfig, (msg) => {
+      logInfo(`${segLabel} ${msg}`.trim(), 'analysis')
+      sendStatus(episodeId, 'uploading', `${segLabel} ${msg}`.trim())
+    })
+
+    // 分析
+    logInfo(`${segLabel} 开始 Gemini 分析...`.trim(), 'analysis')
+    sendStatus(episodeId, 'analyzing', `${segLabel} 正在分析视频...`.trim())
+    updateEpisode(db, episodeId, 'analyzing')
+
+    const analysisResult = await analyzeVideo(fileUri, geminiConfig, prompt)
+
+    totalInputTokens += analysisResult.inputTokens
+    totalOutputTokens += analysisResult.outputTokens
+
+    logInfo(`${segLabel} 分析完成，tokens: ${analysisResult.inputTokens} + ${analysisResult.outputTokens}`.trim(), 'analysis')
+
+    segmentRawResults.push({
+      index: seg.index,
+      timeOffset: seg.startTime,
+      duration: seg.duration,
+      rawText: analysisResult.text,
+    })
+  }
+
+  // 6. 合并多段结果（或直接使用单段结果）
+  let finalRawText: string
+
+  if (needsMerge) {
+    logInfo(`开始合并 ${segmentRawResults.length} 个片段的分析结果...`, 'analysis')
+    sendStatus(episodeId, 'merging', '正在用 AI 合并多段分析结果...')
+
+    const mergeResult = await mergeSegmentResults(segmentRawResults, geminiConfig, (msg) => {
+      logInfo(msg, 'analysis')
+      sendStatus(episodeId, 'merging', msg)
+    })
+
+    totalInputTokens += mergeResult.inputTokens
+    totalOutputTokens += mergeResult.outputTokens
+    finalRawText = mergeResult.text
+
+    logInfo(`合并完成，合并 tokens: ${mergeResult.inputTokens} + ${mergeResult.outputTokens}`, 'analysis')
+  } else {
+    finalRawText = segmentRawResults[0].rawText
+  }
+
+  // 7. 存储原始结果和 token 计数
+  updateEpisode(db, episodeId, 'analyzing', {
+    raw_result: finalRawText,
+    cost_input_tokens: totalInputTokens,
+    cost_output_tokens: totalOutputTokens,
   })
-  logInfo(`分析完成，输入 tokens: ${analysisResult.inputTokens}，输出 tokens: ${analysisResult.outputTokens}`, 'analysis')
 
-  // 6. Parse response
-  sendStatusToRenderer(episodeId, 'parsing', '正在解析分析结果...')
-  const parsed = parseGeminiResponse(analysisResult.text)
+  logInfo(`总 tokens: 输入 ${totalInputTokens}, 输出 ${totalOutputTokens}`, 'analysis')
 
+  // 8. 解析结构化数据
+  sendStatus(episodeId, 'parsing', '正在解析分析结果...')
+  const parsed = parseGeminiResponse(finalRawText)
   logInfo(`解析完成：${parsed.characters.length} 个角色，${parsed.segments.length} 个片段`, 'analysis')
 
-  // 7. Save to database
+  // 9. 写入数据库
   saveAnalysisResult(db, episodeId, episode.project_id, parsed)
 
-  // 8. Mark done
-  updateEpisodeStatus(db, episodeId, 'done')
-  sendStatusToRenderer(episodeId, 'done', '分析完成')
+  // 10. 完成
+  updateEpisode(db, episodeId, 'done')
+  sendStatus(episodeId, 'done', '分析完成')
   logInfo(`第 ${episode.episode_number} 集处理完成`, 'analysis')
 
   return parsed
 }
+
+// ========== IPC 注册 ==========
 
 export function registerAnalysisHandlers(): void {
   ipcMain.handle('analysis:run', async (_event, episodeId: number): Promise<IpcResult> => {
@@ -143,49 +254,35 @@ export function registerAnalysisHandlers(): void {
       return { success: true, data: result }
     } catch (err: any) {
       logError(`分析失败: ${err.message}`, 'analysis')
-
-      // Update episode status to error
       try {
         const db = getDatabase()
-        updateEpisodeStatus(db, episodeId, 'error', { error_message: err.message })
-        sendStatusToRenderer(episodeId, 'error', `分析失败: ${err.message}`)
-      } catch {
-        // ignore DB update failure
-      }
-
+        updateEpisode(db, episodeId, 'error', { error_message: err.message })
+        sendStatus(episodeId, 'error', `分析失败: ${err.message}`)
+      } catch { /* ignore */ }
       return { success: false, error: err.message }
     }
   })
 
   ipcMain.handle('analysis:retry', async (_event, episodeId: number): Promise<IpcResult> => {
     try {
-      // Clear existing segments for this episode
       const db = getDatabase()
       db.prepare('DELETE FROM segments WHERE episode_id = ?').run(episodeId)
-
-      // Reset episode state
-      updateEpisodeStatus(db, episodeId, 'pending', {
+      updateEpisode(db, episodeId, 'pending', {
         raw_result: null,
         error_message: null,
         cost_input_tokens: null,
         cost_output_tokens: null,
       })
-
       logInfo(`重试分析 episode ${episodeId}`, 'analysis')
-
       const result = await runAnalysis(episodeId)
       return { success: true, data: result }
     } catch (err: any) {
       logError(`重试分析失败: ${err.message}`, 'analysis')
-
       try {
         const db = getDatabase()
-        updateEpisodeStatus(db, episodeId, 'error', { error_message: err.message })
-        sendStatusToRenderer(episodeId, 'error', `重试分析失败: ${err.message}`)
-      } catch {
-        // ignore
-      }
-
+        updateEpisode(db, episodeId, 'error', { error_message: err.message })
+        sendStatus(episodeId, 'error', `重试分析失败: ${err.message}`)
+      } catch { /* ignore */ }
       return { success: false, error: err.message }
     }
   })

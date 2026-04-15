@@ -5,6 +5,7 @@ import {
   needsCompression,
   compressVideo,
   generateOutputPath,
+  type CompressOptions,
 } from '../services/video-processor'
 import { logInfo, logError } from '../utils/logger'
 
@@ -29,65 +30,56 @@ export function registerVideoHandlers(): void {
     try {
       const db = getDatabase()
       const episode = db.prepare('SELECT * FROM episodes WHERE id = ?').get(episodeId) as any
-      if (!episode) {
-        return { success: false, error: `Episode ${episodeId} not found` }
+      if (!episode) return { success: false, error: `Episode ${episodeId} not found` }
+      if (!episode.video_path) return { success: false, error: `Episode ${episodeId} has no video file` }
+
+      const getSetting = (key: string, fallback: string) => {
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
+        return row?.value ?? fallback
       }
 
-      if (!episode.video_path) {
-        return { success: false, error: `Episode ${episodeId} has no video file` }
-      }
-
-      // Get compression threshold from settings (default 200 MB)
-      const thresholdRow = db.prepare("SELECT value FROM settings WHERE key = ?").get('compression_threshold_mb') as { value: string } | undefined
-      const thresholdMB = thresholdRow ? parseFloat(thresholdRow.value) : 200
-
+      const thresholdMB = parseFloat(getSetting('compression_threshold_mb', '200'))
       const shouldCompress = await needsCompression(episode.video_path, thresholdMB)
 
       if (!shouldCompress) {
-        logInfo(`Video for episode ${episodeId} does not need compression (under ${thresholdMB}MB)`, 'video')
+        logInfo(`集数 ${episodeId} 视频无需压缩（小于 ${thresholdMB}MB）`, 'video')
         return { success: true, data: episode.video_path }
       }
 
-      logInfo(`Compressing video for episode ${episodeId}`, 'video')
-
-      // Update status to compressing
+      logInfo(`开始压缩集数 ${episodeId} 的视频`, 'video')
       db.prepare('UPDATE episodes SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
         .run('compressing', episodeId)
 
-      const outputPath = generateOutputPath(episode.video_path)
+      const outputPath = generateOutputPath(episode.video_path, 'compressed')
+      const opts: CompressOptions = {
+        crf: parseInt(getSetting('compress_crf', '28')),
+        preset: getSetting('ffmpeg_preset', 'ultrafast'),
+        maxResolution: parseInt(getSetting('compress_max_resolution', '720')),
+        audioBitrate: '64k',
+      }
 
-      // Send progress events to renderer
       const onProgress = (percent: number) => {
-        const windows = BrowserWindow.getAllWindows()
-        for (const win of windows) {
+        for (const win of BrowserWindow.getAllWindows()) {
           if (!win.isDestroyed()) {
             win.webContents.send('video:compress-progress', { episodeId, percent })
           }
         }
       }
 
-      const resultPath = await compressVideo(episode.video_path, outputPath, onProgress)
+      const resultPath = await compressVideo(episode.video_path, outputPath, opts, onProgress)
 
-      // Update episode with compressed path
-      db.prepare(
-        'UPDATE episodes SET compressed_video_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      ).run(resultPath, episodeId)
+      db.prepare('UPDATE episodes SET compressed_video_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        .run(resultPath, episodeId)
 
-      logInfo(`Compression complete for episode ${episodeId}: ${resultPath}`, 'video')
+      logInfo(`集数 ${episodeId} 视频压缩完成: ${resultPath}`, 'video')
       return { success: true, data: resultPath }
     } catch (err: any) {
       logError(err.message, 'video:compress')
-
-      // Update episode status to error
       try {
         const db = getDatabase()
-        db.prepare(
-          'UPDATE episodes SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        ).run('error', err.message, episodeId)
-      } catch {
-        // ignore DB update failure
-      }
-
+        db.prepare('UPDATE episodes SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run('error', err.message, episodeId)
+      } catch { /* ignore */ }
       return { success: false, error: err.message }
     }
   })
